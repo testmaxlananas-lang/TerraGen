@@ -89,7 +89,7 @@ fn cancels(zone: &[[f64; 2]], reg: &Registry) -> String {
 }
 
 #[test]
-#[cfg_attr(windows, ignore)]
+#[ignore = "plusieurs minutes, et des centaines de demandes à des serveurs publics"]
 fn zones_de_reference() {
     if minecraft::find_jar().is_none() {
         minecraft::download_jar().unwrap();

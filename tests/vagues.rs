@@ -214,7 +214,7 @@ fn attempt(zone: &Zone, reg: &Registry, catalog: &Catalog, sizes: &Mutex<[usize;
 }
 
 #[test]
-#[cfg_attr(windows, ignore)]
+#[ignore = "une demi-heure, et des milliers de demandes à des serveurs publics"]
 fn zones_au_hasard() {
     let range = std::env::var("TERRAGEN_VAGUE").unwrap_or("0-47".into());
     let (first, last) = range.split_once('-').expect("première-dernière");
