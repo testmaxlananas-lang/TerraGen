@@ -19,6 +19,8 @@ use std::time::Duration;
 const PX: usize = 8;
 /// Portée de la ligne de toits, en mètres.
 const REACH: f64 = 130.;
+/// Relief nécessaire autour de la zone, en mètres.
+pub const AROUND_ZONE: f64 = REACH + 25.;
 const STEP: f64 = 0.5;
 /// Hauteur supposée de l'appareil au-dessus du sol.
 const EYE: f64 = 2.;
@@ -88,11 +90,17 @@ struct Shot {
     error: f64,
 }
 
+/// Photo décodée et sa dominante.
+struct Picture {
+    image: RgbImage,
+    cast: Lab,
+}
+
 pub struct Album {
     frame: Frame,
     shots: Vec<Shot>,
     /// Dernières vues ouvertes, la plus récente à la fin.
-    opened: Mutex<Vec<(usize, Arc<RgbImage>)>>,
+    opened: Mutex<Vec<(usize, Arc<Picture>)>>,
     /// Une vue demandée par deux murs à la fois n'est ouverte qu'une fois.
     opening: Vec<Mutex<()>>,
     found: Stats,
@@ -100,6 +108,7 @@ pub struct Album {
     seen: Mutex<(HashSet<usize>, HashSet<usize>, usize)>,
 }
 
+#[derive(Clone)]
 /// Mur à lire : ses deux bouts vus au sol, et ses limites en hauteur.
 pub struct Wall {
     /// Longitude et latitude, dans le sens des colonnes.
@@ -125,7 +134,11 @@ pub struct Hole {
 }
 
 pub struct Reading {
+    /// Hauteur, en blocs, à partir de laquelle le mur a été vu.
+    pub low: i32,
     pub color: Lab,
+    /// Nombre de vues d'accord sur la couleur ; 0 : ne pas s'y fier.
+    pub trust: f64,
     /// La couleur est celle d'un mur, pas d'une devanture ou d'un soutènement.
     pub sure: bool,
     /// Assez nette pour en copier les ouvertures.
@@ -142,6 +155,57 @@ fn is_sky(p: [f64; 3]) -> bool {
 
 fn is_leaf(p: [f64; 3]) -> bool {
     p[1] > p[0] + 4. && p[1] > p[2] + 12.
+}
+
+/// Dominante d'une photo, ramenée à une clarté de 100. Sur 360°, ciel, sol et murs réunis sont
+/// presque gris, à peine chauds : le reste vient de l'appareil ou de l'ombre bleue.
+fn cast(image: &RgbImage) -> Lab {
+    let rows = image.height() * 69 / 100;
+    let points = (0..rows).step_by(9).flat_map(|y| (0..image.width()).step_by(9).map(move |x| (x, y)));
+    let all: Vec<Lab> = points.map(|(x, y)| from_srgb(image.get_pixel(x, y).0)).collect();
+    let mean = middle(&all);
+    let part = |k: usize, usual: f64| 100. * (mean[k] - usual) / mean[0].max(25.);
+    // Une rue ocre rend la photo chaude sans que l'appareil y soit pour rien : corrigée à moitié.
+    let warm = |v: f64| if v > 0. { v / 2. } else { v };
+    [0., part(1, 0.).clamp(-2.5, 2.5), warm(part(2, 1.)).clamp(-5., 3.)]
+}
+
+/// Teinte à une clarté de 75, pour comparer des murs plus ou moins éclairés.
+pub fn tint(c: Lab) -> [f64; 2] {
+    [1, 2].map(|k| c[k] * 75. / c[0].max(25.))
+}
+
+/// Couleur dominante : la teinte la plus fréquente, là où une médiane mêlerait la brique à l'arbre devant elle.
+fn main(pixels: &[Lab]) -> Lab {
+    const CELL: f64 = 1.5;
+    let cell = |c: &Lab| [1, 2].map(|k| (c[k] / CELL).floor() as i32);
+    let mut count: HashMap<[i32; 2], usize> = HashMap::new();
+    pixels.iter().for_each(|c| *count.entry(cell(c)).or_default() += 1);
+    let around =
+        |[a, b]: [i32; 2]| -> usize { (0..9).filter_map(|k| count.get(&[a + k % 3 - 1, b + k / 3 - 1])).sum() };
+    let Some(top) = count.keys().copied().max_by_key(|&k| (around(k), k)) else { return [0.; 3] };
+    let near = |c: &&Lab| (0..2).all(|k| (cell(c)[k] - top[k]).abs() <= 1);
+    middle(&pixels.iter().filter(near).copied().collect::<Vec<_>>())
+}
+
+/// Accorde toutes les vues d'un même mur : couleur, et nombre de vues qui la confirment (0 = à ne pas croire).
+fn agree(views: &[(Lab, bool)]) -> (Lab, f64) {
+    let hue = [0, 1].map(|k| median(views.iter().map(|v| tint(v.0)[k]).collect()));
+    let near = |v: &&(Lab, bool)| (tint(v.0)[0] - hue[0]).hypot(tint(v.0)[1] - hue[1]) < 2.5;
+    let kept: Vec<_> = views.iter().filter(near).collect();
+    let trust: f64 = kept.iter().map(|v| if v.1 { 1. } else { 0.4 }).sum();
+    // Le contre-jour assombrit, rien n'éclaircit : on penche vers les vues claires.
+    let mut light: Vec<f64> = kept.iter().map(|v| v.0[0]).collect();
+    light.sort_by(f64::total_cmp);
+    let Some(light) = light.get(light.len() * 6 / 10).copied() else { return (views[0].0, 0.) };
+    let (chroma, angle) = (hue[0].hypot(hue[1]), hue[1].atan2(hue[0]).to_degrees());
+    // Pierre, brique et enduit vont du rouge brique au jaune : au-delà, bâche, enseigne ou store.
+    let needed = match (chroma > 3.5, (25. ..108.).contains(&angle)) {
+        (true, false) => 3.,
+        _ if chroma > 9. => 1.4,
+        _ => 0.7,
+    };
+    ([light, hue[0] * light / 75., hue[1] * light / 75.], if trust >= needed { trust } else { 0. })
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -463,13 +527,12 @@ fn collect<T>(task: Task<T>) -> Result<T> {
     }
 }
 
-/// Recherche des photos et relief de leurs abords, lancés avant même que les bâtiments soient placés.
+/// Recherche des photos, lancée avant même que les bâtiments soient placés.
 /// Tout s'arrête si on l'abandonne.
 pub struct Early {
     frame: Frame,
     wide: Bounds,
-    /// Photos du secteur ; s'il y en a, le relief qui servira à les recaler : dessus de tout, puis sol.
-    found: Task<(Found, Option<Task<[Raster; 2]>>)>,
+    found: Task<Found>,
     stop: CancelOnDrop,
 }
 
@@ -481,24 +544,9 @@ impl Early {
             let (dx, dy) = (m / frame.kx, m / Frame::KY);
             Bounds { lon0: zone.lon0 - dx, lat0: zone.lat0 - dy, lon1: zone.lon1 + dx, lat1: zone.lat1 + dy }
         };
-        let (near, wide) = (grow(20.), grow(REACH + 25.));
+        let (near, wide) = (grow(20.), grow(AROUND_ZONE));
         let stop = CancelOnDrop(Token::child());
-        let token = stop.0.clone();
-        let found = apart(stop.0.clone(), move || {
-            let found = trace::time("photos : recherche", || search(near))?;
-            let lidar = move || -> Result<[Raster; 2]> {
-                trace::time("photos : LiDAR élargi", || {
-                    std::thread::scope(|s| {
-                        let a = par::spawn(s, || ign::lidar("MNS", wide).map_err(|e| e.to_string()));
-                        let b = par::spawn(s, || ign::lidar("MNT", wide).map_err(|e| e.to_string()));
-                        let (a, b) = (par::join(a), par::join(b));
-                        Ok([a?, b?])
-                    })
-                })
-            };
-            let relief = (!found.is_empty()).then(|| apart(token, lidar));
-            Ok((found, relief))
-        });
+        let found = apart(stop.0.clone(), move || trace::time("photos : recherche", || search(near)));
         Early { frame, wide, found, stop }
     }
 }
@@ -506,9 +554,15 @@ impl Early {
 impl Album {
     /// Télécharge et recale les photos ; `None` s'il n'y en a pas dans le secteur.
     /// Seules comptent celles que `useful` accepte, d'après leur position.
-    pub fn open(early: Early, useful: &dyn Fn([f64; 2]) -> bool, progress: Tally) -> Result<Option<Self>> {
+    /// `mns` et `mnt` couvrent la zone et `AROUND_ZONE` mètres autour.
+    pub fn open(
+        early: Early,
+        [mns, mnt]: [&Raster; 2],
+        useful: &dyn Fn([f64; 2]) -> bool,
+        progress: Tally,
+    ) -> Result<Option<Self>> {
         let Early { frame, wide, found, stop: _stop } = early;
-        let (found, relief) = collect(found)?;
+        let found = collect(found)?;
         // Une photo tous les quelques mètres suffit, mais on garde plusieurs passages : pluie, nuit, arbres.
         let mut ids: Vec<&String> = found.keys().collect();
         ids.sort();
@@ -523,7 +577,9 @@ impl Album {
         }
         let mut list: Vec<_> = kept.into_iter().collect();
         list.sort_by_key(|(k, _)| *k);
-        let Some(relief) = relief.filter(|_| !list.is_empty()) else { return Ok(None) };
+        if list.is_empty() {
+            return Ok(None);
+        }
 
         let land: OnceLock<std::result::Result<[Relief; 2], String>> = OnceLock::new();
         let horizon: OnceLock<Horizon> = OnceLock::new();
@@ -605,8 +661,7 @@ impl Album {
         let mut shots: Vec<(usize, std::result::Result<Shot, &str>)> = std::thread::scope(|s| {
             par::spawn(s, || {
                 let made = job::run(Token::child(), || {
-                    let [mns, mnt] = collect(relief)?;
-                    let grids = || [Relief::new(&mns, &frame, wide), Relief::new(&mnt, &frame, wide)];
+                    let grids = || [Relief::new(mns, &frame, wide), Relief::new(mnt, &frame, wide)];
                     Ok(trace::time("photos : grilles", grids))
                 });
                 // Toujours renseigné, même en cas d'échec : les autres fils l'attendent.
@@ -659,7 +714,7 @@ impl Album {
         Stats { selected: seen.0.len(), used: seen.1.len(), unread: seen.2, ..self.found.clone() }
     }
 
-    fn image(&self, k: usize) -> Option<Arc<RgbImage>> {
+    fn image(&self, k: usize) -> Option<Arc<Picture>> {
         const KEPT: usize = 40;
         let recent = || {
             let mut opened = locked(&self.opened);
@@ -678,7 +733,9 @@ impl Album {
             return Some(image);
         }
         let open = || image::load_from_memory(&self.shots[k].file);
-        let image = Arc::new(trace::time("façades : redécodage", open).ok()?.to_rgb8());
+        let image = trace::time("façades : redécodage", open).ok()?.to_rgb8();
+        let cast = cast(&image);
+        let image = Arc::new(Picture { image, cast });
         let mut opened = locked(&self.opened);
         opened.push((k, image.clone()));
         if opened.len() > KEPT {
@@ -687,8 +744,9 @@ impl Album {
         Some(image)
     }
 
-    /// Meilleure lecture du mur ; `hidden` dit si un bâtiment coupe la vue entre deux points.
-    pub fn read(&self, wall: &Wall, hidden: &dyn Fn([f64; 2], [f64; 2]) -> bool) -> Option<Reading> {
+    /// Meilleure lecture du mur ; `shown` donne la hauteur, en blocs, à partir de laquelle un point du mur se voit
+    /// depuis un appareil placé là, à cette altitude.
+    pub fn read(&self, wall: &Wall, shown: &dyn Fn([f64; 2], [f64; 2], f64) -> f64) -> Option<Reading> {
         let [a, b] = wall.ends.map(|p| self.frame.flat(p));
         let front = self.frame.flat(wall.front);
         let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
@@ -710,36 +768,69 @@ impl Album {
             })
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let seen = near.iter().filter(|(_, k)| !hidden(wall.front, self.frame.geo(self.shots[*k].at))).take(6);
-        let flatten = |k: usize| {
+        // Un petit bâtiment devant ne cache que le bas : on lit ce qui dépasse, s'il en reste au moins deux étages.
+        let part = |k: usize| -> Option<Wall> {
+            let shot = &self.shots[k];
+            let low = shown(wall.front, self.frame.geo(shot.at), shot.eye).max(wall.low as f64).ceil();
+            let left = wall.high as f64 - low;
+            let enough = low <= wall.low as f64 + 0.5 || left >= 6. && left >= 0.35 * (wall.high - wall.low) as f64;
+            enough.then(|| Wall { low: low as i32, ..wall.clone() })
+        };
+        let seen = near.iter().filter_map(|&(_, k)| Some((k, part(k)?))).take(6);
+        let flatten = |(k, part): (usize, Wall)| {
             job::check();
             let image = self.image(k)?;
-            trace::time("façades : redressement", || Facade::new(&self.shots[k], &image, wall, a, b)).map(|f| (k, f))
+            trace::time("façades : redressement", || Facade::new(k, &self.shots[k], &image, part, a, b))
         };
-        let mut views: Vec<(usize, Facade)> = seen.filter_map(|(_, k)| flatten(*k)).collect();
-        views.sort_by(|a, b| a.1.doubt.total_cmp(&b.1.doubt));
+        let mut views: Vec<Facade> = seen.filter_map(flatten).collect();
+        views.sort_by(|a, b| a.doubt.total_cmp(&b.doubt));
         // La plus sûre qui soit lisible ; à fiabilité voisine, celle où l'on voit le plus d'ouvertures.
         let mut best: Option<(f64, usize, Reading)> = None;
-        for (k, (_, view)) in views.iter().enumerate() {
-            let Some(reading) = trace::time("façades : lecture", || view.read(wall)) else { continue };
-            let value = 0.05 * reading.holes.len().min(8) as f64 + if reading.legible { 1. } else { 0. } - view.doubt;
+        let mut colors = Vec::new();
+        for (k, view) in views.iter().enumerate() {
+            let Some(mut reading) = trace::time("façades : lecture", || view.read()) else { continue };
+            if std::env::var_os("TERRAGEN_FACADES").is_some() {
+                let c = reading.color;
+                println!(
+                    "VUE {:.6}_{:.6} {} {:.2} {:.2} {:.2} {:.2} {} {}",
+                    wall.front[1],
+                    wall.front[0],
+                    view.shot,
+                    c[0],
+                    c[1],
+                    c[2],
+                    view.doubt,
+                    reading.legible,
+                    reading.sure
+                );
+            }
+            colors.push((reading.color, reading.legible));
+            let cut = (view.wall.low - wall.low) as f64 / (wall.high - wall.low) as f64;
+            reading.low = view.wall.low;
+            let value = 0.05 * reading.holes.len().min(8) as f64 + if reading.legible { 1. } else { 0. }
+                - view.doubt
+                - 0.6 * cut;
             if best.as_ref().is_none_or(|b| value > b.0) {
                 best = Some((value, k, reading));
             }
         }
         let mut tally = locked(&self.seen);
-        tally.0.extend(views.iter().map(|v| v.0));
+        tally.0.extend(views.iter().map(|v| v.shot));
         match &best {
-            Some(b) => _ = tally.1.insert(views[b.1].0),
+            Some(b) => _ = tally.1.insert(views[b.1].shot),
             None => tally.2 += 1,
         }
         drop(tally);
+        // Les ouvertures viennent de la meilleure vue, la couleur de toutes.
+        if let Some((_, _, reading)) = &mut best {
+            (reading.color, reading.trust) = agree(&colors);
+        }
         // Contrôle à l'œil : `TERRAGEN_FACADES=dossier` garde chaque façade redressée et ce qui y a été lu.
         if let Some((folder, view)) =
-            std::env::var_os("TERRAGEN_FACADES").zip(views.get(best.as_ref().map_or(0, |b| b.1)).map(|v| &v.1))
+            std::env::var_os("TERRAGEN_FACADES").zip(views.get(best.as_ref().map_or(0, |b| b.1)))
         {
             let name = format!("{:.6}_{:.6}.png", wall.front[1], wall.front[0]);
-            let _ = view.sketch(wall, best.as_ref().map(|b| &b.2)).save(std::path::Path::new(&folder).join(name));
+            let _ = view.sketch(best.as_ref().map(|b| &b.2)).save(std::path::Path::new(&folder).join(name));
         }
         best.map(|b| b.2)
     }
@@ -747,6 +838,10 @@ impl Album {
 
 /// Mur redressé, première ligne en haut.
 struct Facade {
+    /// Partie du mur que cette photo voit.
+    wall: Wall,
+    /// Rang de la photo dans l'album.
+    shot: usize,
     w: usize,
     h: usize,
     pixels: Vec<Lab>,
@@ -758,7 +853,14 @@ struct Facade {
 const ABOVE: usize = 2;
 
 impl Facade {
-    fn new(shot: &Shot, image: &RgbImage, wall: &Wall, a: [f64; 2], b: [f64; 2]) -> Option<Self> {
+    fn new(
+        rank: usize,
+        shot: &Shot,
+        Picture { image, cast }: &Picture,
+        wall: Wall,
+        a: [f64; 2],
+        b: [f64; 2],
+    ) -> Option<Self> {
         let (w, h) = (wall.length * PX, ((wall.high - wall.low) as usize + ABOVE) * PX);
         let (iw, ih) = (image.width() as f64, image.height() as f64);
         let mut raw = Vec::with_capacity(w * h);
@@ -801,6 +903,7 @@ impl Facade {
         let above = share(0..PX, is_sky);
         let doubt = 3. * sky + 1.5 * leaf + shot.error / 12. - 0.5 * above;
         let mut pixels: Vec<Lab> = raw.iter().map(|p| from_srgb(p.map(|v| v as u8))).collect();
+        pixels.iter_mut().for_each(|c| *c = [c[0], c[1] - cast[1] * c[0] / 100., c[2] - cast[2] * c[0] / 100.]);
         // Huisseries et volets blancs, le plus clair du mur, servent de blanc : la photo est souvent sous-exposée.
         let mut light: Vec<(Lab, usize)> = pixels[ABOVE * PX * w..].iter().copied().zip(0..).collect();
         let white = middle_of_light(&mut light, 95);
@@ -808,11 +911,12 @@ impl Facade {
         // Par temps couvert l'ombre bleuit : on retire ce voile, jamais une teinte chaude.
         let veil = white[2].clamp(-4., 0.);
         pixels.iter_mut().for_each(|c| *c = [c[0] * gain, c[1] * gain, (c[2] - veil) * gain]);
-        Some(Facade { w, h, pixels, leaf: raw.iter().map(|p| is_leaf(*p)).collect(), doubt })
+        Some(Facade { wall, shot: rank, w, h, pixels, leaf: raw.iter().map(|p| is_leaf(*p)).collect(), doubt })
     }
 
     /// Façade redressée, ouvertures encadrées, couleur retenue en bas (noire si la lecture est refusée).
-    fn sketch(&self, wall: &Wall, read: Option<&Reading>) -> RgbImage {
+    fn sketch(&self, read: Option<&Reading>) -> RgbImage {
+        let wall = &self.wall;
         let mut out = RgbImage::from_fn(self.w as u32, self.h as u32 + 8, |x, y| {
             let base = read.map_or([0.; 3], |r| r.color);
             let painted = |r: &Reading| {
@@ -851,7 +955,8 @@ impl Facade {
             .collect()
     }
 
-    fn read(&self, wall: &Wall) -> Option<Reading> {
+    fn read(&self) -> Option<Reading> {
+        let wall = &self.wall;
         let (w, h) = (self.w, self.h);
         // Teinte locale du mur : médiane des plus clairs à moins de 1,75 bloc, sans ciel ni feuilles.
         const CELL: usize = 4;
@@ -888,6 +993,7 @@ impl Facade {
         if plain.len() * 5 < (floor - roof) * w * 2 || even < 0.55 * plain.len() as f64 || color[0] < 50. {
             return None;
         }
+        let shown = main(&plain);
 
         let holes = find(&dark, w, h);
         let up = |row: f64| (wall.high + ABOVE as i32) as f64 - row / PX as f64;
@@ -959,7 +1065,15 @@ impl Facade {
                 out.len()
             );
         }
-        Some(Reading { color, sure, legible, holes: out, paint: self.paint(wall, color) })
+        Some(Reading {
+            low: wall.low,
+            color: shown,
+            trust: 0.,
+            sure,
+            legible,
+            holes: out,
+            paint: self.paint(wall, color),
+        })
     }
 
     /// Blocs du rez-de-chaussée franchement d'une autre couleur que le mur, par plages d'au moins trois de large.
@@ -1103,6 +1217,15 @@ fn find(dark: &[f64], w: usize, h: usize) -> Vec<Spot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_odd_photo_does_not_paint_the_wall() {
+        let (stone, tarp, brick) = ([70., 0.5, 4.5], [65., 6.5, 1.], [60., 8.5, 7.]);
+        let (color, trust) = agree(&[(tarp, true), (stone, false), (stone, true)]);
+        assert!(trust > 0. && (color[1] - 0.5).abs() < 0.1, "{color:?} {trust}");
+        assert_eq!(agree(&[(tarp, true)]).1, 0.);
+        assert!(agree(&[(brick, true), (brick, true)]).1 > 1.5);
+    }
 
     #[test]
     fn finds_the_windows_and_nothing_else() {

@@ -2,11 +2,11 @@
 
 use crate::Result;
 use crate::ground::{self, Site};
-use crate::house::{Plot, Town};
+use crate::house::{self, Plot, Town};
 use crate::ign::{self, Bounds, Footprint};
 use crate::job::{self, CancelOnDrop, Outcome, Token};
 use crate::palette::{self, Catalog};
-use crate::photo::{Album, Early, Stats};
+use crate::photo::{self, Album, Early, Stats};
 use crate::progress::{self, PHOTOS, Report, Waiting};
 use crate::projection::{from_geo, to_geo};
 /// Parallélisation des boucles indépendantes (projection, échantillonnage LiDAR).
@@ -153,6 +153,28 @@ struct Grid {
     l: i32,
 }
 
+/// Colonnes d'un seul tenant, par les côtés.
+fn groups(grid: &Grid, cells: &std::collections::HashSet<usize>) -> Vec<Vec<usize>> {
+    let mut left = cells.clone();
+    let mut order: Vec<usize> = cells.iter().copied().collect();
+    order.sort_unstable();
+    let mut out = Vec::new();
+    for start in order {
+        if !left.remove(&start) {
+            continue;
+        }
+        let mut group = vec![start];
+        let mut k = 0;
+        while k < group.len() {
+            let (x, z) = ((group[k] as i32 % grid.w) + grid.x0, (group[k] as i32 / grid.w) + grid.z0);
+            group.extend(sides([x, z]).iter().filter_map(|c| grid.index(*c)).filter(|i| left.remove(i)));
+            k += 1;
+        }
+        out.push(group);
+    }
+    out
+}
+
 impl Grid {
     fn index(&self, [x, z]: [i32; 2]) -> Option<usize> {
         let (x, z) = (x - self.x0, z - self.z0);
@@ -184,12 +206,14 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
 
     let (lon, lat) = (range(zone, 0), range(zone, 1));
     let wfs = Bounds { lon0: lon.0, lat0: lat.0, lon1: lon.1, lat1: lat.1 };
-    let wait = Waiting::new(report, "Téléchargement des bâtiments", &["cadastre", "BD TOPO"]);
-    let (cadastre, bdtopo) = std::thread::scope(|s| {
+    let wait = Waiting::new(report, "Téléchargement des bâtiments", &["cadastre", "BD TOPO", "monuments"]);
+    let (cadastre, bdtopo, places) = std::thread::scope(|s| {
         let layer = "CADASTRALPARCELS.PARCELLAIRE_EXPRESS:batiment";
         let a = par::spawn(s, || wait.track("cadastre", || ign::buildings(layer, wfs)));
         let b = par::spawn(s, || wait.track("BD TOPO", || ign::buildings("BDTOPO_V3:batiment", wfs)));
-        (par::join(a), par::join(b))
+        let places = "BDTOPO_V3:zone_d_activite_ou_d_interet";
+        let c = par::spawn(s, || wait.track("monuments", || ign::buildings(places, wfs)));
+        (par::join(a), par::join(b), par::join(c))
     });
     let (cadastre, bdtopo) = (cadastre?, bdtopo?);
     // Un bâtiment qui déborde de la projection n'empêche pas de construire les autres.
@@ -199,6 +223,14 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     };
     let parcels: Vec<Option<Shape>> = par::map(cadastre.len(), &|k| shape(&cadastre[k]));
     let topo: Vec<Option<Shape>> = par::map(bdtopo.len(), &|k| shape(&bdtopo[k]));
+
+    // La fiche d'un opéra ou d'un hôtel de ville dit seulement « commercial » ; c'est cette couche qui le nomme.
+    let named = places.is_ok();
+    let mut landmark: std::collections::HashSet<[i32; 2]> = std::collections::HashSet::new();
+    for f in places.unwrap_or_default().iter().filter(|f| house::is_landmark(f.props["nature"].as_str().unwrap_or("")))
+    {
+        landmark.extend(shape(f).into_iter().flat_map(|s| s.cells));
+    }
 
     // Un bâtiment est retenu s'il est majoritairement dans la sélection.
     let inside: std::collections::HashSet<[i32; 2]> = fill(&selection).into_iter().collect();
@@ -240,10 +272,12 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
     let bounds = Bounds { lon0: lon.0 - MARGIN, lat0: lat.0 - MARGIN, lon1: lon.1 + MARGIN, lat1: lat.1 + MARGIN };
     // Le serveur des photos est le plus lent : la recherche part dès que l'emprise est connue.
     let early = catalog.map(|_| Early::start(bounds));
+    // Les photos de rue se recalent sur les toits alentour : autant tout demander en une fois.
+    let margin = if catalog.is_some() && !shapes.is_empty() { photo::AROUND_ZONE + 5. } else { 0. };
     let wait = Waiting::new(report, "Téléchargement du relief LiDAR", &["sol", "toits et arbres"]);
     let (mnt, mns) = std::thread::scope(|s| {
-        let a = par::spawn(s, || wait.track("sol", || ign::lidar("MNT", bounds)));
-        let b = par::spawn(s, || wait.track("toits et arbres", || ign::lidar("MNS", bounds)));
+        let a = par::spawn(s, || wait.track("sol", || ign::lidar("MNT", bounds, margin)));
+        let b = par::spawn(s, || wait.track("toits et arbres", || ign::lidar("MNS", bounds, margin)));
         (par::join(a), par::join(b))
     });
     let (mnt, mns) = (mnt?, mns?);
@@ -309,7 +343,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         wall.sort();
         wall.dedup();
         let is_wall: std::collections::HashSet<_> = wall.iter().copied().collect();
-        let cells: Vec<usize> = s.cells.iter().filter_map(|c| grid.index(*c)).collect();
+        let mut cells: Vec<usize> = s.cells.iter().filter_map(|c| grid.index(*c)).collect();
         // Bande de toit juste derrière les murs.
         let band: Vec<f64> = s
             .cells
@@ -323,6 +357,19 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         if gutter - base < 1.5 {
             ignored += 1;
             continue;
+        }
+        // Le cadastre dessine souvent l'îlot plein : là où le LiDAR voit le sol, c'est une cour.
+        if gutter - base >= 5. {
+            let open: std::collections::HashSet<usize> =
+                cells.iter().copied().filter(|&i| surface[i].is_some_and(|h| h - ground[i] < 2.)).collect();
+            let courts = groups(&grid, &open);
+            let yard: std::collections::HashSet<usize> =
+                courts.into_iter().filter(|g| g.len() >= 9).flatten().collect();
+            // Jamais au point de vider le bâtiment : le LiDAR peut dater d'avant sa construction.
+            if 2 * yard.len() < cells.len() {
+                cells.retain(|i| !yard.contains(i));
+                wall.retain(|c| grid.index(*c).is_none_or(|i| !yard.contains(&i)));
+            }
         }
         let n = s.cells.len() as f64;
         let mid = |k: usize| s.cells.iter().map(|c| c[k] as f64 + 0.5).sum::<f64>() / n;
@@ -387,7 +434,8 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let photos = CancelOnDrop(Token::child());
         let token = photos.0.clone();
         // Sans bâtiment, elles ne serviraient à rien : la recherche déjà partie s'arrête là.
-        let open = move || job::run(token, || Album::open(early, &useful, &tally(report)));
+        let relief = [&mns, &mnt];
+        let open = move || job::run(token, || Album::open(early, relief, &useful, &tally(report)));
         let album = built.contains(&true).then(|| s.spawn(open));
         let width = grid.w as usize;
         let site =
@@ -460,10 +508,20 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         let card = |v: &std::collections::HashMap<usize, usize>| {
             v.iter().max_by_key(|(k, n)| (**n, **k)).map(|(&k, _)| &bdtopo[k].props)
         };
+        if !named {
+            paint.warnings.push(
+                "Lieux nommés de l'IGN indisponibles : un monument peut recevoir des fenêtres d'immeuble.".into(),
+            );
+        }
+        // Un petit local dans le périmètre d'un musée reste un immeuble ordinaire.
+        let famous = |k: usize| {
+            let cells = &shapes[k].cells;
+            cells.len() >= 400 && 10 * cells.iter().filter(|c| landmark.contains(*c)).count() > 6 * cells.len()
+        };
         let plots: Vec<Plot> = plans
             .iter()
             .zip(&votes)
-            .map(|(p, v)| Plot { rings: &shapes[p.3].rings, gutter: p.0.gutter, props: card(v) })
+            .map(|(p, v)| Plot { rings: &shapes[p.3].rings, gutter: p.0.gutter, props: card(v), landmark: famous(p.3) })
             .collect();
         let photo = paint.photo.take().ok_or("photo aérienne absente")?;
         let color = |i: usize| photo.sample(geo[i][0], geo[i][1]).map(palette::from_srgb);

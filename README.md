@@ -58,7 +58,7 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 | **Water** | real depth, banks and level |
 | **Trees** | found one by one in the LiDAR, then replaced by a model of the same type and size |
 | **Façades** | colours, windows, shutters and shopfronts read from street photos |
-| **Roofs** | shape from the LiDAR, colour from the aerial photo |
+| **Roofs** | shape from the LiDAR, colour from the aerial photo; mansards get a slate slope, a zinc top and dormers; courtyards are left open |
 
 Blocks are chosen for their **colour**, never for their name.
 
@@ -66,14 +66,14 @@ Blocks are chosen for their **colour**, never for their name.
 
 ### How façades are read
 
-360° street photos from [Panoramax](https://panoramax.fr) often have a wrong heading. TerraGen corrects it by matching the skyline of the photo with the skyline of the LiDAR, then flattens the photo onto each wall to find its colour and openings. On the street side, a wall with no usable photo borrows the style of its nearest photographed neighbour. Courtyard walls stay blank.
+360° street photos from [Panoramax](https://panoramax.fr) often have a wrong heading. TerraGen corrects it by matching the skyline of the photo with the skyline of the LiDAR, then flattens the photo onto each wall to find its openings. Its colour is a vote between all the photos that see it, then weighed against what the rest of the neighbourhood shows, so one odd photo (an advertising tarp, a tree) does not paint a building. On the street side, a wall with no usable photo borrows the style of its nearest photographed neighbour, or a plain window rhythm when there is none. Courtyard walls stay blank.
 
 ## Known limitations
 
 This is version 0.1, meant as a **solid base to build on**, not a finished map.
 
 - Metropolitan France only, where LiDAR HD is available.
-- Façades depend on street photos: good in Paris, often blank in villages.
+- Façades depend on street photos: good in Paris, mostly guessed in villages.
 - Some windows are missing or misplaced; balconies are not read.
 - Churches and monuments get the right volume, but no doors or windows.
 - Walls at an angle are jagged, and interiors are empty.

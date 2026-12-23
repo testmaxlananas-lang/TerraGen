@@ -156,6 +156,8 @@ const MEADOW: [(&str, &str); 8] = [
 pub struct Catalog {
     /// Blocs choisis pour leur couleur.
     pub blocks: Vec<Block>,
+    /// Blocs dont seuls les quatre côtés sont pareils (grès, os, champignon), avec la couleur du côté : pour les murs.
+    pub sides: Vec<Block>,
     /// Dégradé de l'herbe, dans l'ordre.
     pub meadow: Vec<Block>,
     /// Escaliers, sans leurs propriétés.
@@ -208,6 +210,42 @@ fn partial(reg: &Registry, names: &[String], suffix: &str, props: &[(&str, &str)
     names.iter().filter(usable).filter_map(read).collect()
 }
 
+/// Cubes que `catalog` ne peut pas prendre parce que leur dessus diffère, mais qui font de bons murs.
+fn sides(reg: &Registry, names: &[String], known: &[Block]) -> Vec<Block> {
+    let read = |id: &String| {
+        let mushroom = id.contains("mushroom_");
+        if !mushroom && EXCLUDED.iter().any(|e| id.contains(*e)) {
+            return None;
+        }
+        let json = reg.assets.json(&format!("assets/minecraft/blockstates/{id}.json"))?;
+        let key = match json["variants"].as_object() {
+            Some(v) if v.contains_key("") => "",
+            Some(v) if v.contains_key("axis=y") => "axis=y",
+            None if mushroom => "down=true,east=true,north=true,south=true,up=true,west=true",
+            _ => return None,
+        };
+        let state = if key.is_empty() { format!("minecraft:{id}") } else { format!("minecraft:{id}[{key}]") };
+        if known.iter().any(|b| b.uniform && b.state.split('[').next() == state.split('[').next()) {
+            return None;
+        }
+        let props = key.split(',').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
+        let geom = reg.geom(reg.state_id(&format!("minecraft:{id}"), props));
+        if !geom.full || geom.be || geom.unknown {
+            return None;
+        }
+        let quads: Vec<_> = geom.parts.iter().filter_map(|p| p.first()).flat_map(|v| &v.1).collect();
+        let mut around = quads.iter().filter(|q| !matches!(q.dir, Some(Dir::Up | Dir::Down)));
+        let first = around.next()?;
+        let biome = reg.biome_colors(reg.biome_id("minecraft:plains"));
+        if around.any(|q| q.tex != first.tex) || first.tint.color(&biome).is_some() {
+            return None;
+        }
+        let (color, grain, motif) = measure(&*reg.assets.texture(&reg.tex_name(first.tex))?)?;
+        Some(Block { state, color, grain, motif, uniform: true })
+    };
+    names.iter().filter_map(read).collect()
+}
+
 /// Tous les cubes pleins utilisables, vus du dessus, avec chaque orientation distincte.
 pub fn catalog(reg: &Registry) -> Result<Catalog> {
     let mut blocks: Vec<(u32, Block)> = Vec::new();
@@ -256,9 +294,11 @@ pub fn catalog(reg: &Registry) -> Result<Catalog> {
     if blocks.is_empty() {
         return Err("aucun bloc lisible dans ce jar Minecraft".into());
     }
+    let sides = sides(reg, &names, &blocks);
     let exists = |id: &str| names.binary_search_by(|n| n.as_str().cmp(id.trim_start_matches("minecraft:"))).is_ok();
     Ok(Catalog {
         blocks,
+        sides,
         meadow: meadow(reg)?,
         stairs: partial(reg, &names, "_stairs", &STAIRS),
         slabs: partial(reg, &names, "_slab", &SLAB),

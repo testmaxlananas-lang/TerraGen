@@ -185,7 +185,7 @@ fn maps(b: Bounds) -> Map {
     let query = |b: Bounds| {
         let bbox = format!("({:.6},{:.6},{:.6},{:.6})", b.lat0, b.lon0, b.lat1, b.lon1);
         format!(
-        "[out:json][timeout:20];(way[\"highway\"]{bbox};way[\"area:highway\"]{bbox};way[\"barrier\"=\"retaining_wall\"]{bbox};way[\"amenity\"=\"parking\"]{bbox};node[\"natural\"=\"tree\"]{bbox};node[\"highway\"=\"crossing\"]{bbox};way[\"landuse\"~\"^(grass|forest|meadow|flowerbed|village_green)$\"]{bbox};way[\"natural\"~\"^(wood|scrub|grassland)$\"]{bbox};way[\"leisure\"=\"garden\"]{bbox};way[\"railway\"~\"^(rail|light_rail|narrow_gauge|funicular|tram)$\"]{bbox};);out tags geom;"
+            "[out:json][timeout:20];(way[\"highway\"]{bbox};way[\"area:highway\"]{bbox};way[\"barrier\"=\"retaining_wall\"]{bbox};way[\"amenity\"=\"parking\"]{bbox};node[\"natural\"=\"tree\"]{bbox};node[\"highway\"=\"crossing\"]{bbox};way[\"landuse\"~\"^(grass|forest|meadow|flowerbed|village_green)$\"]{bbox};way[\"natural\"~\"^(wood|scrub|grassland)$\"]{bbox};way[\"leisure\"=\"garden\"]{bbox};way[\"railway\"~\"^(rail|light_rail|narrow_gauge|funicular|tram)$\"]{bbox};);out tags geom;"
         )
     };
     let parse = |e: &Value| -> Option<Way> {
@@ -613,8 +613,7 @@ impl Field {
         let near: Vec<f64> = (-3..=3).map(|i| a + (i as f64 * 4.).to_radians()).collect();
         let (score, a, k) = search(&near, &[k * 0.75, k * 0.87, k, k * 1.15, k * 1.3]);
         let toward = (a.cos(), a.sin());
-        (score > 0.25)
-            .then(|| par::map(top.len(), &|i| self.shaded(ground, top, horizon[i], toward, k, i)))
+        (score > 0.25).then(|| par::map(top.len(), &|i| self.shaded(ground, top, horizon[i], toward, k, i)))
     }
 }
 
@@ -917,9 +916,8 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     let rgb: Vec<Option<[f64; 3]>> = par::map(n, &|i| {
         let east = if (i + 1) % field.w == 0 { i - 1 } else { i };
         let south = if i + field.w >= n { i - field.w } else { i };
-        let step = |k: usize| {
-            [site.geo[east + 1][k] - site.geo[east][k], site.geo[south + field.w][k] - site.geo[south][k]]
-        };
+        let step =
+            |k: usize| [site.geo[east + 1][k] - site.geo[east][k], site.geo[south + field.w][k] - site.geo[south][k]];
         let (u, v) = (step(0), step(1));
         let mut sum = [0.; 3];
         for a in 0..25 {
@@ -1034,7 +1032,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
         report("Choix des blocs", &format!("{} ({} sur {total})", label(k), done + 1));
         let cells: Vec<usize> = (0..n).filter(|&i| kind[i] == k).collect();
         let (role, cover) = k;
-        let blocks: Vec<&Block> = catalog.blocks.iter().collect();
+        let mut blocks: Vec<&Block> = catalog.blocks.iter().collect();
 
         // Les objets posés là le jour de la photo (voitures, passants, parasols) jurent avec leur entourage.
         const WIDEST: f64 = 9.;
@@ -1056,7 +1054,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
             }
         }
         let seen: Vec<usize> = cells.iter().copied().filter(|&i| weight[window.at(i)] > 0.).collect();
-        let center: Lab = if seen.len() >= 30 {
+        let mut center: Lab = if seen.len() >= 30 {
             std::array::from_fn(|c| quantile(&mut seen.iter().map(|&i| color[i][c]).collect::<Vec<_>>(), 0.5))
         } else {
             match role {
@@ -1067,6 +1065,19 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
                 _ => palette::from_srgb([120, 120, 118]),
             }
         };
+        // Vu d'avion, le voile de l'air éclaircit le bitume et lui donne une pointe de couleur qu'il n'a pas.
+        // Une piste vraiment colorée (cyclable, bus) dépasse largement ce voile et garde sa teinte.
+        let mut veil = 0.;
+        if role == Role::Road && cover == Cover::Asphalt && center[1].hypot(center[2]) < 4. {
+            veil = 5.;
+            center = [center[0], 0.2 * center[1], 0.2 * center[2] - 0.2];
+            // À cette clarté, l'œil voit la moindre pointe de vert ou de brun.
+            let grey = |b: &&Block| (b.color[1] - center[1]).hypot(b.color[2] - center[2]) < 1.;
+            let greys: Vec<&Block> = blocks.iter().copied().filter(grey).collect();
+            if greys.len() >= 5 {
+                blocks = greys;
+            }
+        }
         // Fond doux, plus le détail de la photo là où elle est lisible.
         let (base, support) = window.part.blur(&lab[0], &weight, WIDEST);
         let (detail, _) = window.part.blur(&lab[0], &weight, 0.8);
@@ -1119,6 +1130,7 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
             }
         }
 
+        cells.iter().for_each(|&i| lightness[i] -= veil);
         let mut spreads: Vec<f64> = cells.iter().map(|&i| lightness[i]).collect();
         let (low, high) = (quantile(&mut spreads, 0.06), quantile(&mut spreads, 0.94));
         let spread = (high - low).clamp(4., 18.);
@@ -1211,6 +1223,20 @@ pub fn paint(site: &Site, catalog: &Catalog, report: Report) -> Result<Paint> {
     (out.low, out.wall, out.rail) = (sides.low, sides.wall, sides.rail);
     out.level = level;
     out.street = kind.iter().map(|k| matches!(k.0, Role::Road | Role::Walk | Role::Path)).collect();
+    // Une place ou une rue piétonne est pavée sans être une chaussée : elle touche une rue, une cour fermée non.
+    let mut reached: Vec<usize> = (0..n).filter(|&i| out.street[i]).collect();
+    for _ in 0..60 {
+        let mut next = Vec::new();
+        for &i in &reached {
+            for j in neighbours(&field, i) {
+                if !out.street[j] && kind[j].0 == Role::Paved && !site.built[j] {
+                    out.street[j] = true;
+                    next.push(j);
+                }
+            }
+        }
+        reached = next;
+    }
     out.soft = kind.iter().map(|k| matches!(k.0, Role::Lawn | Role::Shade | Role::Soil)).collect();
     out.trees = trees.unwrap_or_default();
     out.water = water;

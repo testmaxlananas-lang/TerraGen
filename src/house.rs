@@ -4,17 +4,19 @@
 
 use crate::build::{Column, Rings};
 use crate::ground::hash;
-use crate::{job, par};
 use crate::palette::{self, Block, Catalog, Lab};
 use crate::photo::{Album, Reading, Wall};
 use crate::projection::to_geo;
 use crate::trees::Decor;
+use crate::{job, par};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DARK: &str = "minecraft:black_concrete";
 const NONE: u32 = u32::MAX;
+/// Ardoise : la photo aérienne voit trop mal un pan raide pour en lire la teinte.
+const SLATE: [u8; 3] = [78, 79, 84];
 /// Nord, est, sud, ouest.
 const NAMES: [&str; 4] = ["north", "east", "south", "west"];
 const STEPS: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
@@ -25,6 +27,8 @@ pub struct Plot<'a> {
     pub gutter: f64,
     /// Fiche de la BD TOPO : étages, matériaux, date.
     pub props: Option<&'a Value>,
+    /// Monument public, d'après les lieux nommés de l'IGN.
+    pub landmark: bool,
 }
 
 pub struct Town<'a> {
@@ -46,7 +50,7 @@ pub struct Town<'a> {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Make {
-    /// Un bloc de large : trappes de fer et barre blanche.
+    /// Un bloc de large : barre blanche devant une vitre.
     Single,
     /// Un bloc d'ouverture à cheval sur deux, entre deux murets.
     Double,
@@ -67,7 +71,6 @@ struct Window<'a> {
 struct Look {
     id: u32,
     at: [i32; 2],
-    color: Lab,
     pitch: i32,
     height: i32,
     wide: f64,
@@ -94,6 +97,8 @@ struct Front {
     /// Sens du parcours.
     side: usize,
     cells: Vec<[i32; 2]>,
+    /// Dessus du voisin plus bas auquel chaque colonne est adossée, `i32::MIN` si elle descend jusqu'au sol.
+    over: Vec<i32>,
     /// Bouts du tracé exact, en blocs.
     ends: [[f64; 2]; 2],
     street: bool,
@@ -201,10 +206,23 @@ impl Town<'_> {
             .filter_map(|(id, s)| s.as_ref().map(|s| self.looks(id as u32, s)))
             .flatten()
             .collect();
+        let faces: Vec<Block> = smooth.iter().chain(self.catalog.sides.iter().filter(calm)).cloned().collect();
+        let colors = self.colors(plots, &shells, &members);
         for (id, shell) in shells.iter().enumerate() {
             job::check();
             if let Some(shell) = shell {
-                self.house(id as u32, &plots[id], shell, &members[id], &looks, &smooth, &mut site, &mut tops);
+                let color = colors[id];
+                self.house(
+                    id as u32,
+                    &plots[id],
+                    shell,
+                    &members[id],
+                    &looks,
+                    color,
+                    [&smooth, &faces],
+                    &mut site,
+                    &mut tops,
+                );
             }
         }
         let mut blocks: Vec<(i32, usize, u16)> = site.blocks.into_iter().map(|((y, i), s)| (y, i, s)).collect();
@@ -239,7 +257,7 @@ impl Town<'_> {
         };
         // Église, monument, château : aucun module d'immeuble, et ni dôme ni clocher rabotés.
         let text = |k: &str| plot.props.and_then(|p| p[k].as_str()).unwrap_or("");
-        let unique = is_unique(text("nature"), text("usage_1"));
+        let unique = plot.landmark || is_unique(text("nature"), text("usage_1"));
         // Un sol plus haut que la gouttière annoncée ne doit pas inverser les bornes.
         let limit = if unique { i32::MAX } else { ((2. * gutter) as i32 + 24).max(2 * base + 6) };
         let raw: HashMap<usize, i32> = cells.iter().map(|&i| (i, height(i).clamp(2 * base + 6, limit))).collect();
@@ -253,8 +271,50 @@ impl Town<'_> {
         let mut eaves = straight(3, &straight(5, &raw));
         let usual = median(&mut eaves.values().copied().collect::<Vec<_>>()).unwrap();
         eaves.values_mut().filter(|v| (**v - usual).abs() <= 3).for_each(|v| *v = usual);
-        let eave: HashMap<usize, i32> = eaves.iter().map(|(&i, &t)| (i, t.div_euclid(2) - 1)).collect();
-        let fronts: Vec<Front> = plot.rings.iter().flat_map(|r| self.fronts(r, &mine)).collect();
+        let whole = |of: &HashMap<usize, i32>| -> HashMap<usize, i32> {
+            of.iter().map(|(&i, &t)| (i, t.div_euclid(2) - 1)).collect()
+        };
+        let rough = whole(&eaves);
+        let fronts: Vec<Front> = plot.rings.iter().flat_map(|r| self.fronts(r, &mine, &rough)).collect();
+        if !unique {
+            // Une façade droite a une seule corniche : un creux court est une erreur du LiDAR, pas une marche.
+            let mut order: Vec<&Front> = fronts.iter().collect();
+            order.sort_by_key(|f| f.cells.len());
+            let mut fixed: HashMap<usize, i32> = HashMap::new();
+            for front in order {
+                let on: Vec<usize> = front.cells.iter().map(|c| self.index(*c).unwrap()).collect();
+                // La hauteur est lue un bloc derrière le mur : sur un brisis, le toit y est déjà monté d'un cran.
+                let back = STEPS[(front.out + 2) % 4];
+                let at = |c: &[i32; 2], d: i32| {
+                    self.index(step(*c, back, d)).filter(|&i| mine(i)).and_then(|i| self.surface[i])
+                };
+                let climb = |c: &[i32; 2]| Some(((at(c, 2)? - at(c, 1)?) * 10.).round() as i32);
+                let climb = median(&mut front.cells.iter().filter_map(climb).collect::<Vec<_>>()).unwrap_or(0);
+                let lower = if climb >= 8 { 2 * (climb as f64 / 10.).round().min(3.) as i32 } else { 0 };
+                let flat = level(&on.iter().map(|i| eaves[i]).collect::<Vec<_>>(), 24).into_iter().map(|t| t - lower);
+                fixed.extend(on.into_iter().zip(flat));
+            }
+            // Coins et recoins : la hauteur de la façade la plus proche, si elle est voisine de la leur.
+            for (&i, v) in &mut eaves {
+                let near = fixed.get(&i).copied().or_else(|| {
+                    let close =
+                        |r| self.near(i, r).filter_map(|j| fixed.get(&j).copied()).min_by_key(|t| (t - *v).abs());
+                    close(1).or_else(|| close(2)).filter(|t| (t - *v).abs() <= 6)
+                });
+                *v = near.unwrap_or(*v);
+            }
+        }
+        let usual = if unique { usual } else { median(&mut eaves.values().copied().collect::<Vec<_>>()).unwrap() };
+        let eave = whole(&eaves);
+        if std::env::var_os("TERRAGEN_FACADES").is_some() && !unique {
+            for f in fronts.iter().filter(|f| f.street) {
+                let count = |of: &HashMap<usize, i32>| {
+                    let line: Vec<i32> = f.cells.iter().map(|c| of[&self.index(*c).unwrap()]).collect();
+                    line.windows(2).filter(|w| w[0] != w[1]).count()
+                };
+                println!("CORNICHE {} {} {}", f.cells.len(), count(&rough), count(&eave));
+            }
+        }
         let readings = fronts.iter().map(|f| self.read(f, &eave)).collect();
         Some(Shell { edge, raw, eave, base, usual, unique, fronts, readings })
     }
@@ -279,18 +339,23 @@ impl Town<'_> {
             high,
             zero: -0.5 - self.y_offset as f64,
         };
-        album.read(&wall, &|a, b| self.hidden(a, b))
+        album.read(&wall, &|a, b, eye| self.shown(a, b, eye))
     }
 
-    /// Un bâtiment de la zone coupe-t-il la vue entre deux points ?
-    fn hidden(&self, a: [f64; 2], b: [f64; 2]) -> bool {
+    /// Hauteur, en blocs, à partir de laquelle le mur en `a` se voit depuis `b`, à l'altitude `eye`,
+    /// par-dessus les bâtiments de la zone.
+    fn shown(&self, a: [f64; 2], b: [f64; 2], eye: f64) -> f64 {
         let block = |p: [f64; 2]| crate::projection::from_geo(p[0], p[1]);
-        let (Some(a), Some(b)) = (block(a), block(b)) else { return true };
-        (1..60).any(|k| {
+        let (Some(a), Some(b)) = (block(a), block(b)) else { return f64::MAX };
+        let eye = eye + self.y_offset as f64;
+        let over = (1..60).filter_map(|k| {
             let t = k as f64 / 62.;
             let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t].map(|v| v.floor() as i32);
-            self.index(p).is_some_and(|i| self.own[i] != NONE)
-        })
+            let i = self.index(p).filter(|&i| self.own[i] != NONE)?;
+            let top = self.surface[i].map_or(f64::MAX, |s| s + self.y_offset as f64 + 0.5);
+            Some(if top == f64::MAX { top } else { (top - eye * t) / (1. - t) })
+        });
+        over.fold(f64::MIN, f64::max)
     }
 
     fn looks(&self, id: u32, shell: &Shell) -> Vec<Look> {
@@ -317,7 +382,6 @@ impl Town<'_> {
             Some(Look {
                 id,
                 at: front.cells[front.cells.len() / 2],
-                color: reading.color,
                 pitch: pitch.unwrap_or(0).clamp(0, 6),
                 height: height.unwrap_or(2).clamp(2, 3),
                 wide: wide.get(wide.len() / 2).copied().unwrap_or(1.),
@@ -325,6 +389,102 @@ impl Town<'_> {
             })
         };
         shell.fronts.iter().zip(&shell.readings).filter_map(look).collect()
+    }
+
+    /// Couleur des murs de chaque bâtiment : ce que disent ses photos, pondéré par ce que montre son quartier.
+    /// Rien n'est propre à une ville : un quartier uni ramène à lui une photo isolée qui détonne,
+    /// un quartier bariolé laisse chacun sa teinte, et un mur vu sur plusieurs photos garde toujours la sienne.
+    fn colors(&self, plots: &[Plot], shells: &[Option<Shell>], members: &[Vec<usize>]) -> Vec<Lab> {
+        struct Seen {
+            id: usize,
+            at: [i32; 2],
+            /// Clarté, puis teinte ramenée à la même clarté.
+            value: Lab,
+            trust: f64,
+        }
+        // Désaccord mesuré entre deux photos d'un même mur, dans six villes.
+        const NOISE: Lab = [5., 0.6, 1.1];
+        let middle = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let make =
+            |id: usize| plots[id].props.and_then(|p| p["materiaux_des_murs"].as_str()).and_then(|m| m.chars().next());
+        let away = |a: [i32; 2], b: [i32; 2]| (a[0] - b[0]).pow(2) + (a[1] - b[1]).pow(2);
+        let see = |(id, shell): (usize, &Option<Shell>)| {
+            let shell = shell.as_ref()?;
+            let walls = shell.fronts.iter().zip(&shell.readings).filter_map(|(f, r)| Some((f, r.as_ref()?)));
+            let all: Vec<_> = walls
+                .filter(|(_, r)| r.trust > 0.)
+                .map(|(f, r)| (r.trust * (f.cells.len() as f64).sqrt(), r.trust, r.color))
+                .collect();
+            let whole: f64 = all.iter().map(|a| a.0).sum();
+            // Médiane pondérée : un pignon peint ne change pas la couleur de l'immeuble.
+            let value = [0, 1, 2].map(|k| {
+                let one = |c: Lab| if k == 0 { c[0] } else { crate::photo::tint(c)[k - 1] };
+                let mut v: Vec<_> = all.iter().map(|a| (one(a.2), a.0)).collect();
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut sum = 0.;
+                let half = v.iter().find(|x| {
+                    sum += x.1;
+                    2. * sum >= whole
+                });
+                half.map(|x| x.0)
+            });
+            let [Some(l), Some(a), Some(b)] = value else { return None };
+            let trust = all.iter().map(|a| a.1).sum();
+            Some(Seen { id, at: self.place(members[id][0]), value: [l, a, b], trust })
+        };
+        let seen: Vec<Seen> = shells.iter().enumerate().filter_map(see).collect();
+        let settle = |s: &Seen| -> Lab {
+            let mut near: Vec<&Seen> = seen.iter().filter(|o| o.id != s.id && away(o.at, s.at) < 200 * 200).collect();
+            near.sort_by_key(|o| away(o.at, s.at));
+            near.truncate(24);
+            if near.len() < 4 {
+                return s.value;
+            }
+            std::array::from_fn(|k| {
+                let usual = middle(near.iter().map(|o| o.value[k]).collect());
+                // Écart quadratique et non médian : quelques murs saumon dans une rue beige sont de vrais murs.
+                let spread = near.iter().map(|o| (o.value[k] - usual).powi(2)).sum::<f64>() / near.len() as f64;
+                let blur = near.iter().map(|o| NOISE[k].powi(2) / o.trust).sum::<f64>() / near.len() as f64;
+                // Variété réelle du quartier, une fois ôté ce que le bruit des photos y ajoute.
+                let real = (spread - blur).max((0.5 * NOISE[k]).powi(2));
+                let own = NOISE[k].powi(2) / s.trust;
+                (s.value[k] * real + usual * own) / (real + own)
+            })
+        };
+        let settled: Vec<(&Seen, Lab)> = seen.iter().map(|s| (s, settle(s))).collect();
+        let color = |id: usize| -> Lab {
+            let Some(shell) = &shells[id] else { return [0.; 3] };
+            if let Some(own) = settled.iter().find(|s| s.0.id == id) {
+                return own.1;
+            }
+            // Jamais photographié : le voisin de même matériau, sinon ce matériau dans toute la zone.
+            let at = self.place(members[id][0]);
+            let made = make(id).filter(|m| ('1'..='6').contains(m));
+            let same = |o: usize| made.is_some() && make(o) == made;
+            let far = |s: &&(&Seen, Lab)| away(s.0.at, at) * if same(s.0.id) { 1 } else { 4 };
+            let next = settled.iter().min_by_key(far).filter(|s| far(s) < 90 * 90 && !shell.unique);
+            let alike: Vec<Lab> = settled.iter().filter(|s| same(s.0.id)).map(|s| s.1).collect();
+            if let Some(next) = next {
+                return next.1;
+            }
+            if alike.len() >= 3 && !shell.unique {
+                return std::array::from_fn(|k| middle(alike.iter().map(|c| c[k]).collect()));
+            }
+            let c = palette::from_srgb(match made {
+                Some('2') => [196, 184, 164],
+                Some('4') => [178, 142, 124],
+                Some('1') => [206, 191, 166],
+                Some('3') => [202, 199, 193],
+                _ => [208, 196, 175],
+            });
+            let [a, b] = crate::photo::tint(c);
+            [c[0], a, b]
+        };
+        let back = |c: Lab| [c[0], c[1] * c[0] / 75., c[2] * c[0] / 75.];
+        (0..plots.len()).map(|id| back(color(id))).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -335,7 +495,8 @@ impl Town<'_> {
         shell: &Shell,
         cells: &[usize],
         looks: &[Look],
-        smooth: &[Block],
+        color: Lab,
+        [smooth, faces]: [&[Block]; 2],
         site: &mut Site,
         tops: &mut [Option<i32>],
     ) {
@@ -344,7 +505,6 @@ impl Town<'_> {
         let mine = |i: usize| self.own[i] == id;
         let ground = |i: usize| self.columns[i].map_or(0, |c| c.water.unwrap_or(c.ground));
         let top = |i: usize| eave.get(&i).map_or_else(|| raw[&i], |e| 2 * (e + 1));
-        let text = |k: &str| plot.props.and_then(|p| p[k].as_str()).unwrap_or("");
         let rise = usual.div_euclid(2) - 1 - base;
         let known = plot.props.and_then(|p| p["nombre_d_etages"].as_f64()).map(|n| n as i32);
         let storeys = known
@@ -353,37 +513,15 @@ impl Town<'_> {
             .max(1);
         let luck = |k: i64| hash(self.place(cells[0])[0] as i64, self.place(cells[0])[1] as i64, 900 + k as u64);
 
-        // Couleur : ses propres photos, sinon le voisin photographié le plus proche, sinon le matériau de l'IGN.
+        let plain = Look { id: NONE, at: [0; 2], pitch: 3, height: 2, wide: 1., shutters: None };
         let nearest = |at: [i32; 2], windows: bool| {
             let far = |l: &&Look| {
                 let d = (l.at[0] - at[0]).pow(2) + (l.at[1] - at[1]).pow(2);
                 if l.id == id { d / 100 } else { d }
             };
-            looks.iter().filter(|l| !windows || l.pitch >= 2).min_by_key(far).filter(|l| far(l) < 90 * 90)
-        };
-        let mut own: Vec<(usize, Lab)> = fronts
-            .iter()
-            .zip(readings)
-            .filter_map(|(f, r)| Some((f.cells.len(), r.as_ref().filter(|r| r.sure)?.color)))
-            .collect();
-        own.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
-        let half = own.iter().map(|o| o.0).sum::<usize>() / 2;
-        let mut sum = 0;
-        let seen_color = own.iter().find(|o| {
-            sum += o.0;
-            sum > half
-        });
-        let guess = palette::from_srgb(match text("materiaux_des_murs").chars().next() {
-            Some('2') => [196, 184, 164],
-            Some('4') => [178, 142, 124],
-            Some('1') => [212, 205, 192],
-            Some('3') => [202, 199, 193],
-            _ => [214, 206, 192],
-        });
-        let color = match (seen_color, nearest(self.place(cells[0]), false)) {
-            (Some(c), _) => c.1,
-            (None, Some(look)) if !unique => look.color,
-            _ => guess,
+            let near = looks.iter().filter(|l| !windows || l.pitch >= 2).min_by_key(far);
+            // Trop loin pour copier ses volets, mais mieux qu'un mur aveugle : la travée la plus courante.
+            near.filter(|l| far(l) < 90 * 90).unwrap_or(&plain)
         };
         // Le jeu assombrit les faces verticales : à bloc égal, le mur paraîtrait plus foncé que sur la photo.
         let color = {
@@ -396,10 +534,12 @@ impl Town<'_> {
             let fits = |b: &&Block| {
                 // Un bloc plus froid que le mur se voit tout de suite, un plus chaud passe.
                 let cold = color[2] - b.color[2] > 0.6 * hue;
+                // Pareil pour un bloc rosé sur de la pierre qui ne l'est pas.
+                let pink = b.color[1] - color[1] > 0.4 * hue;
                 let gap = (b.color[1] - color[1]).hypot(b.color[2] - color[2]);
-                gap < hue && !cold && (-light.min(7.)..light).contains(&(b.color[0] - color[0]))
+                gap < hue && !cold && !pink && (-light.min(7.)..light).contains(&(b.color[0] - color[0]))
             };
-            smooth.iter().filter(fits).cloned().collect()
+            faces.iter().filter(fits).cloned().collect()
         };
         // Le milieu du mur prend la nuance la plus claire : c'est elle qui doit avoir la couleur lue.
         let main = |count: usize| [color[0] - 2. * (count - 1) as f64, color[1], color[2]];
@@ -407,11 +547,36 @@ impl Town<'_> {
             .iter()
             .map(|&(hue, light, count)| (near(hue, light), count))
             .find(|(v, count)| palette::shades(v, main(*count), 4., *count).len() == *count);
-        let (kin, count) = kin.unwrap_or_else(|| (smooth.to_vec(), 3));
-        let wall = tones(&kin, main(count), 4., count);
+        let wall = match &kin {
+            Some((kin, count)) => tones(kin, main(*count), 4., *count),
+            // Aucun bloc de cette couleur : on part du plus ressemblant. Un mur vif doit rester vif, quitte à
+            // foncer ; un mur pâle doit rester clair, quitte à perdre un peu de sa teinte.
+            None => {
+                let weight = if color[1].hypot(color[2]) > 7. { 6. } else { 3. };
+                let gap = |b: &Block| {
+                    let hue = (b.color[1] - color[1]).hypot(b.color[2] - color[2]);
+                    (b.color[0] - color[0]).powi(2) + (weight * hue).powi(2)
+                };
+                // Plus froid que le mur, un bloc vire au rose ou au gris.
+                let warm = |b: &&Block| color[2] - b.color[2] < 2.2;
+                let Some(best) = faces.iter().filter(warm).min_by(|a, b| gap(a).total_cmp(&gap(b))) else { return };
+                let alike = |b: &&Block| {
+                    (b.color[1] - best.color[1]).hypot(b.color[2] - best.color[2]) < 2.6
+                        && (-9. ..0.1).contains(&(b.color[0] - best.color[0]))
+                };
+                let kin: Vec<Block> = faces.iter().filter(alike).cloned().collect();
+                let two = palette::shades(&kin, [best.color[0] - 2., best.color[1], best.color[2]], 4., 2);
+                if two.len() == 2 {
+                    two.iter().filter_map(|t| faces.iter().find(|b| b.state == t.state)).collect()
+                } else {
+                    vec![best]
+                }
+            }
+        };
         if std::env::var_os("TERRAGEN_FACADES").is_some() {
             let names: Vec<_> = wall.iter().map(|b| &b.state[10..]).collect();
-            println!("bâtiment {id} : photo {} teinte {:?} {names:?}", seen_color.is_some(), palette::to_srgb(color));
+            let at = self.place(cells[0]);
+            println!("bâtiment {id} {at:?} : teinte {:?} {color:.1?} {names:?}", palette::to_srgb(color));
         }
         let light = wall[wall.len() - 1];
         let (Some(pillar), Some(stairs)) =
@@ -426,15 +591,41 @@ impl Town<'_> {
             if hue(own) > 1.5 { closest(blocks, stone).unwrap_or(own) } else { own }
         };
         let (pillar, stairs) = (trim(pillar, &self.catalog.walls), trim(stairs, &self.catalog.stairs));
-        let mut seen: Vec<Lab> = cells.iter().filter(|i| !edge.contains(i)).filter_map(|&i| (self.photo)(i)).collect();
-        seen.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        let mean = |k: usize| {
-            let middle = &seen[seen.len() / 4..(3 * seen.len()).div_ceil(4)];
-            middle.iter().map(|c| c[k]).sum::<f64>() / middle.len() as f64
+        // Un comble à la Mansart a deux toits : un bord raide en ardoise, un dessus presque plat en zinc.
+        let tilt = |i: usize| -> f64 {
+            let at = |k: usize| self.sides(i)[k].filter(|&j| mine(j)).map_or(top(i), |j| top(j));
+            ((at(0) - at(2)) as f64 / 4.).hypot((at(1) - at(3)) as f64 / 4.)
         };
-        let tile = if seen.is_empty() { [55., 0., 0.] } else { [mean(0), mean(1), mean(2)] };
-        let tiles = tones(smooth, tile, 4., 3);
+        let inner: Vec<usize> = cells.iter().copied().filter(|i| !edge.contains(i)).collect();
+        let leaning: HashSet<usize> = inner.iter().copied().filter(|&i| tilt(i) >= 0.8).collect();
+        let steep: HashSet<usize> = inner
+            .iter()
+            .copied()
+            .filter(|&i| self.near(i, 1).filter(|j| leaning.contains(j) || edge.contains(j) && mine(*j)).count() >= 5)
+            .filter(|i| leaning.contains(i))
+            .collect();
+        let typical = |part: &[usize]| -> Option<Lab> {
+            let mut seen: Vec<Lab> = part.iter().filter_map(|&i| (self.photo)(i)).collect();
+            seen.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            // Un pan à l'ombre paraît plus sombre qu'il n'est : on lit plutôt du côté clair.
+            let middle = &seen[seen.len() * 4 / 10..(seen.len() * 85).div_ceil(100)];
+            let mean = |k: usize| middle.iter().map(|c| c[k]).sum::<f64>() / middle.len() as f64;
+            (!middle.is_empty()).then(|| [mean(0), mean(1), mean(2)])
+        };
+        let flat: Vec<usize> = inner.iter().copied().filter(|i| !steep.contains(i)).collect();
+        let level = |part: &mut dyn Iterator<Item = usize>| median(&mut part.map(top).collect::<Vec<_>>());
+        let above = level(&mut flat.iter().copied()) > level(&mut steep.iter().copied());
+        let cover = typical(if flat.len() >= 12 { &flat } else { &inner }).unwrap_or([55., 0., 0.]);
+        // Tuile et ardoise couvrent tout le toit ; seul le zinc, gris et clair, se pose sur un brisis d'ardoise.
+        let zinc = cover[1].hypot(cover[2]) < 3. && cover[0] > 50.;
+        let mansard = !unique && zinc && above && 10 * steep.len() >= inner.len() && flat.len() >= 12;
+        let tiles = tones(smooth, cover, 4., 3);
         let slabs: Vec<&Block> = tiles.iter().filter_map(|t| closest(&self.catalog.slabs, t.color)).collect();
+        let slate = tones(smooth, palette::from_srgb(SLATE), 3., 3);
+        let slate_slab = closest(&self.catalog.slabs, palette::from_srgb(SLATE));
+        if std::env::var_os("TERRAGEN_FACADES").is_some() {
+            println!("TOIT {id} mansart {mansard} raide {} plat {} {cover:.1?}", steep.len(), flat.len());
+        }
 
         // Murs : sombre au pied et sous la corniche, clair au milieu.
         for &i in edge {
@@ -444,8 +635,13 @@ impl Town<'_> {
                 let k = (high - y).min((y - low).max(0)) as usize;
                 site.put(y, i, &wall[k.min(wall.len() - 1)].state);
             }
+            // La couverture va jusqu'au bord : sinon chaque toit est cerné d'un liseré clair.
+            if !unique {
+                site.put(high, i, if mansard { &slate[0].state } else { &tiles[0].state });
+            }
             tops[i] = Some(high);
         }
+        let eave_near = |i: usize| usual.div_euclid(2).min(top(i).div_euclid(2));
         // Toit creux : juste de quoi fermer jusqu'au voisin le plus bas.
         let peak = cells.iter().map(|&i| top(i)).max().unwrap();
         for &i in cells.iter().filter(|i| !edge.contains(i)) {
@@ -455,13 +651,20 @@ impl Town<'_> {
             let bottom = (around.unwrap_or(t).div_euclid(2)).min(full).max(ground(i) + 1);
             let shade = |n: usize| ((t - usual).max(0) as usize * n / (peak - usual + 1).max(1) as usize).min(n - 1);
             // Dôme, tambour, clocher : une paroi raide est en pierre, pas en couverture.
-            let steep = unique && full - bottom >= 1;
-            let skin = if steep { light } else { tiles[shade(tiles.len())] };
+            // De même un décroché de plus d'un étage : c'est le mur du corps le plus haut.
+            let sheer = if unique { full - bottom >= 1 } else { full - bottom >= 4 };
+            let dark = mansard && steep.contains(&i);
+            let skin = match (sheer, dark) {
+                (true, _) => light,
+                (_, true) => slate[(full - eave_near(i)).clamp(0, slate.len() as i32 - 1) as usize],
+                _ => tiles[shade(tiles.len())],
+            };
             for y in bottom..=full {
                 site.put(y, i, &skin.state);
             }
             if t % 2 != 0 && !slabs.is_empty() {
-                let own = closest(&self.catalog.slabs, light.color).filter(|_| steep);
+                let own = closest(&self.catalog.slabs, light.color).filter(|_| sheer);
+                let own = own.or(slate_slab.filter(|_| dark));
                 let slab = &own.unwrap_or(slabs[shade(slabs.len())]).state;
                 site.put(full + 1, i, &format!("{slab}[type=bottom,waterlogged=false]"));
             }
@@ -472,28 +675,97 @@ impl Town<'_> {
         if unique {
             return;
         }
+        for (i, high) in self.chimneys(cells, edge, &top) {
+            let full = top(i).div_euclid(2) - 1;
+            let red = (self.photo)(i).is_some_and(|c| c[1] > 6.);
+            let skin = if red { "minecraft:bricks" } else { &light.state };
+            (full + 1..=full + high).for_each(|y| site.put(y, i, skin));
+            site.put(full + high + 1, i, "minecraft:flower_pot");
+            tops[i] = Some(full + high + 1);
+        }
         let floor = |k: i32| base + 1 + (k as f64 * (rise - 1) as f64 / storeys as f64).round() as i32;
         let around = Around { town: self, eave, edge, tops, id, smooth };
         let read = |k: usize| readings[k].as_ref().is_some_and(|r| r.legible);
         let fake = |k: usize| fronts[k].street && !read(k);
         let main = (0..fronts.len()).filter(|&k| fake(k)).max_by_key(|&k| fronts[k].cells.len());
         let any = (0..fronts.len()).any(read);
+        if std::env::var_os("TERRAGEN_FACADES").is_some() {
+            for (k, f) in fronts.iter().enumerate() {
+                let c = f.cells[f.cells.len() / 2];
+                let why = if read(k) {
+                    "lue"
+                } else if !f.street {
+                    "cour"
+                } else if nearest(c, true).id == NONE {
+                    "travée-courante"
+                } else {
+                    "imitee"
+                };
+                println!("MUR {id} {why} {} {} {}", f.cells.len(), c[0], c[1]);
+            }
+        }
         for (k, front) in fronts.iter().enumerate() {
             if let Some(reading) = readings[k].as_ref().filter(|r| r.legible) {
                 around.copy(front, reading, pillar, site);
-            } else if let Some(look) = nearest(front.cells[front.cells.len() / 2], true).filter(|_| front.street) {
+                // Étages du bas cachés à la photo par un petit bâtiment : même rythme que le reste.
+                if front.street && reading.low > base + 4 {
+                    let look = nearest(front.cells[front.cells.len() / 2], true);
+                    around.imitate(front, look, storeys, &floor, None, reading.low, pillar, site);
+                }
+            } else if front.street {
+                let look = nearest(front.cells[front.cells.len() / 2], true);
                 let door =
                     (main == Some(k) && !any).then(|| ["dark_oak", "spruce", "oak"][(3. * luck(4)) as usize % 3]);
-                around.imitate(front, look, storeys, &floor, door, pillar, site);
+                around.imitate(front, look, storeys, &floor, door, i32::MAX, pillar, site);
             }
             if front.street && storeys >= 3 {
                 around.cornice(front, stairs, site);
             }
+            if mansard && front.street {
+                let look = nearest(front.cells[front.cells.len() / 2], true);
+                let roof = closest(&self.catalog.slabs, tiles[tiles.len() - 1].color);
+                around.dormers(front, look, &light.state, roof, &top, site);
+            }
         }
     }
 
+    /// Souches de cheminées : petites bosses étroites que le LiDAR voit dépasser du toit, avec leur hauteur.
+    fn chimneys(&self, cells: &[usize], edge: &HashSet<usize>, top: &dyn Fn(usize) -> i32) -> Vec<(usize, i32)> {
+        let rise = |i: usize| -> Option<i32> {
+            // Au bord de la rue, le LiDAR mélange toit et vide ; entre deux immeubles, il est juste.
+            if edge.contains(&i) && self.sides(i).iter().any(|j| j.is_none_or(|j| self.own[j] == NONE)) {
+                return None;
+            }
+            let over = self.surface[i]? + self.y_offset as f64 + 0.5 - top(i) as f64 / 2.;
+            (over >= 1.).then(|| over.round() as i32)
+        };
+        let mut left: HashMap<usize, i32> = cells.iter().filter_map(|&i| Some((i, rise(i)?))).collect();
+        let mut out = Vec::new();
+        for &start in cells {
+            let Some(high) = left.remove(&start) else { continue };
+            let mut group = vec![(start, high)];
+            let mut k = 0;
+            while k < group.len() {
+                for j in self.near(group[k].0, 1) {
+                    group.extend(left.remove(&j).map(|h| (j, h)));
+                }
+                k += 1;
+            }
+            // Plus large ou plus haut : lucarne, cage d'ascenseur ou arbre.
+            let across = |axis: usize| {
+                let v = group.iter().map(|g| self.place(g.0)[axis]);
+                v.clone().max().unwrap() - v.min().unwrap() + 1
+            };
+            let high = median(&mut group.iter().map(|g| g.1).collect::<Vec<_>>()).unwrap();
+            if across(0).min(across(1)) <= 2 && group.len() <= 10 && high <= 4 {
+                out.extend(group.iter().map(|g| (g.0, high)));
+            }
+        }
+        out
+    }
+
     /// Façades libres d'un contour : côtés presque droits, sans les parties collées à un voisin.
-    fn fronts(&self, ring: &[[f64; 2]], mine: &dyn Fn(usize) -> bool) -> Vec<Front> {
+    fn fronts(&self, ring: &[[f64; 2]], mine: &dyn Fn(usize) -> bool, eave: &HashMap<usize, i32>) -> Vec<Front> {
         let mut points: Vec<[f64; 2]> = ring.to_vec();
         points.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.3);
         if points.first() == points.last() {
@@ -512,25 +784,41 @@ impl Town<'_> {
             let slope = (b[1 - along] - a[1 - along]) / (b[along] - a[along]);
             let side = if along == 0 { 1 } else { 2 };
             // Bloc de bord le plus proche du tracé, vers l'un ou l'autre côté.
-            let find = |u: i32, facing: usize| -> Option<[i32; 2]> {
+            // Libre devant, ou adossé à un voisin nettement plus bas : au-dessus de lui, c'est encore une façade.
+            let clear = |c: [i32; 2], facing: usize| -> Option<i32> {
+                let mut over = i32::MIN;
+                for d in 1..=2 {
+                    let j = self.index(step(c, STEPS[facing], d))?;
+                    if self.own[j] != NONE {
+                        if mine(j) {
+                            return None;
+                        }
+                        over = over.max((self.surface[j]? + self.y_offset as f64 + 0.5).ceil() as i32);
+                    }
+                }
+                let high = eave.get(&self.index(c)?)?;
+                (over == i32::MIN || over + 4 <= *high).then_some(over)
+            };
+            let find = |u: i32, facing: usize| -> Option<([i32; 2], i32)> {
                 let v = (a[1 - along] + (u as f64 + 0.5 - a[along]) * slope).floor() as i32;
                 [0, 1, -1, 2, -2, 3, -3].into_iter().find_map(|o| {
                     let c = if along == 0 { [u, v + o] } else { [v + o, u] };
                     let inside = self.index(c).is_some_and(mine);
-                    let open = (1..=2).all(|d| self.free(step(c, STEPS[facing], d)).is_some());
-                    (inside && open).then_some(c)
+                    clear(c, facing).filter(|_| inside).map(|over| (c, over))
                 })
             };
             for facing in if along == 0 { [0, 2] } else { [1, 3] } {
-                let mut run: Vec<[i32; 2]> = Vec::new();
+                let mut run: Vec<([i32; 2], i32)> = Vec::new();
                 for u in a[along].floor() as i32..=b[along].floor() as i32 + 1 {
                     let cell = find(u, facing).filter(|_| u <= b[along].floor() as i32);
                     if let Some(c) = cell {
                         run.push(c);
                     } else if run.len() >= 3 {
-                        let cells = std::mem::take(&mut run);
+                        let (cells, over): (Vec<_>, Vec<_>) = std::mem::take(&mut run).into_iter().unzip();
                         let seen = |c: &&[i32; 2]| {
-                            (1..=5).filter_map(|d| self.index(step(**c, STEPS[facing], d))).any(|i| self.street[i])
+                            // Par-dessus un voisin bas, la rue est derrière lui.
+                            let ahead = (1..=30).filter_map(|d| self.index(step(**c, STEPS[facing], d)));
+                            ahead.skip_while(|&i| self.own[i] != NONE).take(5).any(|i| self.street[i])
                         };
                         let street = 2 * cells.iter().filter(seen).count() > cells.len();
                         let first = cells[0][along] as f64;
@@ -538,7 +826,7 @@ impl Town<'_> {
                             let v = a[1 - along] + (u - a[along]) * slope;
                             if along == 0 { [u, v] } else { [v, u] }
                         });
-                        out.push(Front { out: facing, side, cells, ends, street });
+                        out.push(Front { out: facing, side, cells, over, ends, street });
                     } else {
                         run.clear();
                     }
@@ -547,6 +835,28 @@ impl Town<'_> {
         }
         out
     }
+}
+
+/// Suite de hauteurs ramenée à des paliers : en changer coûte `price`, s'écarter d'un palier coûte l'écart.
+fn level(v: &[i32], price: i32) -> Vec<i32> {
+    let mut steps = v.to_vec();
+    steps.sort_unstable();
+    steps.dedup();
+    let mut cost = vec![0; steps.len()];
+    let mut from: Vec<Vec<usize>> = Vec::with_capacity(v.len());
+    for &h in v {
+        let best = (0..steps.len()).min_by_key(|&k| cost[k]).unwrap();
+        let least = cost[best];
+        from.push((0..steps.len()).map(|k| if cost[k] <= least + price { k } else { best }).collect());
+        cost = (0..steps.len()).map(|k| cost[k].min(least + price) + (h - steps[k]).abs()).collect();
+    }
+    let Some(mut k) = (0..steps.len()).min_by_key(|&k| cost[k]) else { return Vec::new() };
+    let mut out = vec![0; v.len()];
+    for i in (0..v.len()).rev() {
+        out[i] = steps[k];
+        k = from[i][k];
+    }
+    out
 }
 
 /// Contour débarrassé des décrochements de moins de `slack` blocs (Douglas-Peucker sur un anneau).
@@ -578,6 +888,12 @@ fn simplify(ring: &[[f64; 2]], slack: f64) -> Vec<[f64; 2]> {
     keep(&turned[..=split], slack, &mut out);
     keep(&turned[split..], slack, &mut out);
     out
+}
+
+/// Lieu dont le bâtiment est en général un monument, d'après la nature que lui donne l'IGN.
+pub fn is_landmark(nature: &str) -> bool {
+    const KNOWN: [&str; 5] = ["Salle de spectacle", "Musée", "Mairie", "Palais de justice", "Préfecture"];
+    KNOWN.iter().any(|k| nature.starts_with(k))
 }
 
 /// Édifice qui ne ressemble à aucun autre, d'après la BD TOPO.
@@ -617,7 +933,7 @@ impl Around<'_> {
     fn ground(&self, front: &Front, u: i32) -> i32 {
         let c = front.cells[u as usize];
         let level = |c| self.town.index(c).and_then(|i| self.town.columns[i]).map_or(i32::MIN, |c| c.ground);
-        level(c).max(level(step(c, STEPS[front.out], 1)))
+        level(c).max(level(step(c, STEPS[front.out], 1))).max(front.over[u as usize])
     }
 
     fn eave(&self, front: &Front, u: i32) -> i32 {
@@ -713,6 +1029,7 @@ impl Around<'_> {
         storeys: i32,
         floor: &dyn Fn(i32) -> i32,
         door: Option<&str>,
+        below: i32,
         pillar: &Block,
         site: &mut Site,
     ) {
@@ -725,6 +1042,9 @@ impl Around<'_> {
             let next = floor(k + 1) - 1;
             let from = (floor(k) + 1).min(next - 1).max(floor(k));
             let to = (from + look.height - 1).min(next);
+            if to + 1 >= below {
+                break;
+            }
             for bay in 0..bays {
                 let x = start + (bay * pitch) as f64;
                 if let Some(kind) = door.filter(|_| k == 0 && bay == bays / 2) {
@@ -747,6 +1067,54 @@ impl Around<'_> {
             let high = |i: &usize| self.town.columns[*i].is_some_and(|c| y > c.ground + 2);
             if let Some(i) = self.town.free(c).filter(high) {
                 site.put(y, i, &state);
+            }
+        }
+    }
+
+    /// Lucarnes dans le brisis, au rythme des fenêtres, là où le toit monte assez pour les loger.
+    fn dormers(
+        &self,
+        front: &Front,
+        look: &Look,
+        jamb: &str,
+        roof: Option<&Block>,
+        top: &dyn Fn(usize) -> i32,
+        site: &mut Site,
+    ) {
+        let n = front.cells.len() as i32;
+        // Une lucarne fait trois blocs de large, et il en faut au moins un d'ardoise entre deux.
+        let pitch = (1..=3).map(|k| k * look.pitch.max(2)).find(|p| *p >= 4).unwrap_or(4);
+        let bays = ((n - 3) / pitch).max(0);
+        let start = (n - 1 - (bays - 1) * pitch) / 2;
+        let back = STEPS[(front.out + 2) % 4];
+        let inside =
+            |c: [i32; 2]| self.town.index(c).filter(|&i| self.town.own[i] == self.id && !self.edge.contains(&i));
+        for u in (0..bays).map(|k| start + k * pitch).filter(|u| (1..n - 1).contains(u)) {
+            let y = self.eave(front, u);
+            let straight =
+                (u - 1..=u + 1).all(|v| self.row(front, v) == self.row(front, u) && self.eave(front, v) == y);
+            let face = [-1, 0, 1].map(|d| inside(step(front.cells[(u + d) as usize], back, 1)));
+            let behind = inside(step(front.cells[u as usize], back, 3));
+            let ([Some(left), Some(mid), Some(right)], Some(behind)) = (face, behind) else { continue };
+            // Le toit doit passer au-dessus trois blocs plus loin, mais pas déjà recouvrir la place.
+            if !straight || top(behind) < 2 * (y + 3) || top(mid) > 2 * (y + 4) {
+                continue;
+            }
+            if std::env::var_os("TERRAGEN_FACADES").is_some() {
+                println!("LUCARNE {} {}", front.cells[u as usize][0], front.cells[u as usize][1]);
+            }
+            for h in y + 1..=y + 2 {
+                site.put(h, left, jamb);
+                site.put(h, right, jamb);
+                site.put(h, mid, "minecraft:end_rod[facing=up]");
+                if let Some(deep) = inside(step(front.cells[u as usize], back, 2)) {
+                    site.put(h, deep, DARK);
+                }
+            }
+            if let Some(roof) = roof {
+                for i in [left, mid, right] {
+                    site.put(y + 3, i, &format!("{}[type=bottom,waterlogged=false]", roof.state));
+                }
             }
         }
     }
@@ -799,22 +1167,19 @@ impl Around<'_> {
                         (on[front.side], on[(front.side + 2) % 4]) = (true, true);
                         site.put(y, i, &joined("minecraft:gray_stained_glass_pane", on, "true", "false", ""));
                     }
-                    // Pas de profondeur : cadre de face, noir juste derrière.
-                    _ if self.hollow(c, back) < 2 => site.put(y, i, &trapdoor("iron", inward, "bottom", true)),
                     // Un muret haut d'un seul côté mange un demi-bloc : l'ouverture fait un bloc, à cheval sur deux.
-                    Make::Double => {
+                    Make::Double if self.hollow(c, back) > 1 => {
                         let jamb = if v == u { (front.side + 2) % 4 } else { front.side };
                         let on: [bool; 4] = std::array::from_fn(|k| k == jamb);
                         site.put(y, i, &joined(&pillar.state, on, "tall", "none", "up=false,"));
                         site.put(y, deep, &trapdoor("iron", inward, "bottom", true));
                     }
+                    // Menuiserie blanche au nu du mur, vitre un bloc derrière, noir au fond.
                     _ => {
-                        site.blocks.remove(&(y, i));
-                        if y == from || y == to {
-                            let half = if y == to { "top" } else { "bottom" };
-                            site.put(y, i, &trapdoor("iron", inward, half, false));
+                        site.put(y, i, "minecraft:end_rod[facing=up]");
+                        if self.hollow(c, back) > 1 {
+                            site.put(y, deep, "minecraft:gray_stained_glass");
                         }
-                        site.put(y, deep, "minecraft:end_rod[facing=up]");
                     }
                 }
             }
@@ -847,6 +1212,16 @@ mod tests {
         let mut corners = simplify(&ring, 1.);
         corners.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
         assert_eq!(corners, [[0., 0.], [0., 8.], [14., 0.], [14., 8.]]);
+    }
+
+    #[test]
+    fn a_dip_is_not_a_step() {
+        let mut v = vec![40; 30];
+        v[10..14].fill(34);
+        assert_eq!(level(&v, 24), [40; 30]);
+        // Deux corps de bâtiment de hauteurs différentes gardent chacun la leur.
+        v = [vec![40; 15], vec![30; 15]].concat();
+        assert_eq!(level(&v, 24), v);
     }
 
     #[test]

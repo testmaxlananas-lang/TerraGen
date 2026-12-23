@@ -258,24 +258,28 @@ fn mosaic(
     Ok(out.into_inner().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Grille LiDAR HD : `MNT` (sol) ou `MNS` (dessus de tout), à 50 cm.
-pub fn lidar(kind: &str, b: Bounds) -> Result<Raster> {
-    grid(&format!("IGNF_LIDAR-HD_{kind}_ELEVATION.ELEVATIONGRIDCOVERAGE.WGS84G"), b)
+/// Grille LiDAR HD : `MNT` (sol) ou `MNS` (dessus de tout), à 50 cm, élargie de `margin` mètres.
+pub fn lidar(kind: &str, b: Bounds, margin: f64) -> Result<Raster> {
+    grid(&format!("IGNF_LIDAR-HD_{kind}_ELEVATION.ELEVATIONGRIDCOVERAGE.WGS84G"), b, margin)
         .map_err(|e| format!("grille {kind} : {e}").into())
 }
 
 /// Même grille d'après les relevés précédents, moins précis, pour les endroits que le LiDAR HD n'a pas encore.
 pub fn older(kind: &str, b: Bounds) -> Result<Raster> {
     let layer = if kind == "MNS" { ".MNS" } else { "" };
-    grid(&format!("ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES{layer}"), b)
+    grid(&format!("ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES{layer}"), b, 0.)
         .map_err(|e| format!("ancien {kind} : {e}").into())
 }
 
-fn grid(layer: &str, b: Bounds) -> Result<Raster> {
-    let [x0, y0] = mercator(b.lon0, b.lat0);
-    let [x1, y1] = mercator(b.lon1, b.lat1);
+fn grid(layer: &str, b: Bounds, margin: f64) -> Result<Raster> {
+    let [left, bottom] = mercator(b.lon0, b.lat0);
+    let [right, top] = mercator(b.lon1, b.lat1);
     let px = PIXEL / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
-    let (width, height) = (((x1 - x0) / px).ceil() as usize, ((y1 - y0) / px).ceil() as usize);
+    // Un nombre entier de pixels : la grille du centre reste la même, avec ou sans marge.
+    let more = (margin / PIXEL).ceil() as usize;
+    let (x0, y1) = (left - more as f64 * px, top + more as f64 * px);
+    let across = |span: f64| (span / px).ceil() as usize + 2 * more;
+    let (width, height) = (across(right - left), across(top - bottom));
     let raw = mosaic(
         &format!(
             "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap\
@@ -319,18 +323,20 @@ pub fn picture(layer: &str, b: Bounds, size: f64) -> Result<Picture> {
     let px = size / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
     let (width, height) = (((x1 - x0) / px).ceil(), ((y1 - y0) / px).ceil());
     let (width, height) = (width as usize, height as usize);
+    // La photo est quinze fois plus légère en JPEG ; une carte à légende doit garder ses couleurs exactes.
+    let format = if layer.starts_with("ORTHOIMAGERY") { "image/jpeg" } else { "image/png" };
     let raw = mosaic(
         &format!(
             "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=\
              &CRS=EPSG:3857"
         ),
-        "image/png",
+        format,
         [x0, y1],
         px,
         [width, height],
         |_| Kind::Image,
         3,
-        &|data| Ok(trace::time("décodage PNG", || image::load_from_memory(&data))?.to_rgb8().into_raw()),
+        &|data| Ok(trace::time("décodage des images IGN", || image::load_from_memory(&data))?.to_rgb8().into_raw()),
     )?;
     let image = image::RgbImage::from_raw(width as u32, height as u32, raw).ok_or("image IGN incomplète")?;
     Ok(Picture { x0, y1, px, image })

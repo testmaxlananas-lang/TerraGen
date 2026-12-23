@@ -7,7 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,7 +21,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(180)))
+        // Pas de durée totale : une connexion lente finit son fichier, une connexion muette est relancée.
+        .timeout_per_read(Some(Duration::from_secs(30)))
         // Le code et `Retry-After` se lisent ici, pas dans une erreur.
         .http_status_as_error(false)
         .user_agent(concat!("terragen/", env!("CARGO_PKG_VERSION")))
@@ -31,6 +32,30 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
         .build()
         .into()
 });
+
+/// Octets reçus depuis le lancement, et demandes en cours.
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn traffic() -> (u64, usize) {
+    (RECEIVED.load(Ordering::Relaxed), ACTIVE.load(Ordering::Relaxed))
+}
+
+/// Compte une demande tant qu'elle existe, même si elle échoue.
+struct Active;
+
+impl Active {
+    fn new() -> Self {
+        ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Active
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -189,6 +214,7 @@ fn exchange(
     token: Option<&job::Token>,
     taken: &AtomicBool,
 ) -> std::result::Result<Answer, String> {
+    let _active = Active::new();
     let source = trace::source(url);
     let start = Instant::now();
     let sent = match form {
@@ -231,7 +257,10 @@ fn exchange(
         }
         match reader.read(&mut part) {
             Ok(0) => break Ok(()),
-            Ok(n) => body.extend_from_slice(&part[..n]),
+            Ok(n) => {
+                RECEIVED.fetch_add(n as u64, Ordering::Relaxed);
+                body.extend_from_slice(&part[..n]);
+            }
             Err(e) => break Err(e.to_string()),
         }
     };
